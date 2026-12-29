@@ -2,6 +2,8 @@ name: i7928-oidc-probe
 
 on:
   pull_request:
+  push:
+    branches: [ i7928-oidc ]
 
 permissions:
   id-token: write
